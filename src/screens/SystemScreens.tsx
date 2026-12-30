@@ -20,6 +20,7 @@ import {
   SecondaryButton,
   StatusLabel,
 } from '../components/ui';
+import { PWAInstallButton } from '../components/PWAControls';
 import {
   ReportStatus,
   SYNC_STATUS_LABELS,
@@ -226,7 +227,7 @@ export const NotificationsScreen: React.FC<{ navigate: (s: AppScreen) => void }>
 
 // SET-01
 export const SettingsScreen: React.FC<{ navigate: (s: AppScreen) => void }> = ({ navigate }) => {
-  const { db, session, darkMode, setDarkMode, exportLocalBackup, logout } = useWorkflow();
+  const { db, session, authMode, darkMode, setDarkMode, exportLocalBackup, logout } = useWorkflow();
   const [backupNotice, setBackupNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   if (!db || !session) return null;
@@ -249,10 +250,16 @@ export const SettingsScreen: React.FC<{ navigate: (s: AppScreen) => void }> = ({
         <div className="space-y-1">
           <h2 className="text-xl font-bold">{session.fullName}</h2>
           <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF]">{session.email}</p>
-          <StatusLabel
-            label={`${USER_ROLE_META[session.role].label} (${USER_ROLE_META[session.role].shortCode})`}
-            tone="info"
-          />
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <StatusLabel
+              label={`${USER_ROLE_META[session.role].label} (${USER_ROLE_META[session.role].shortCode})`}
+              tone="info"
+            />
+            <StatusLabel
+              label={authMode === 'firebase' ? 'Google Cloud Sync' : 'Mode Lokal Offline'}
+              tone={authMode === 'firebase' ? 'success' : 'warning'}
+            />
+          </div>
         </div>
       </Panel>
 
@@ -284,6 +291,7 @@ export const SettingsScreen: React.FC<{ navigate: (s: AppScreen) => void }> = ({
       </Panel>
 
       <Panel className="p-5 space-y-2.5">
+        <PWAInstallButton className="w-full justify-start" />
         <SecondaryButton
           icon={<CloudCog className="w-4 h-4" />}
           onClick={() => navigate({ name: 'SYNC_STATUS' })}
@@ -367,8 +375,16 @@ export const AccessControlScreen: React.FC<{ navigate: (s: AppScreen) => void }>
 
 // SYNC-01
 export const SyncStatusScreen: React.FC<{ navigate: (s: AppScreen) => void }> = ({ navigate }) => {
-  const { db, triggerManualSync } = useWorkflow();
-  const [notice, setNotice] = useState<string | null>(null);
+  const {
+    db,
+    authMode,
+    cloudIsAdmin,
+    cloudSeedInitialized,
+    cloudSyncing,
+    initializeCloudSeed,
+    triggerManualSync,
+  } = useWorkflow();
+  const [notice, setNotice] = useState<{ tone: 'success' | 'warning' | 'danger'; text: string } | null>(null);
   if (!db) return null;
 
   return (
@@ -383,21 +399,45 @@ export const SyncStatusScreen: React.FC<{ navigate: (s: AppScreen) => void }> = 
       </button>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF]">
-          Antrean Outbox lokal menyimpan seluruh perubahan sampai server sinkronisasi tersedia.
-        </p>
-        <PrimaryButton
-          icon={<CloudCog className="w-4 h-4" />}
-          onClick={() => {
-            const res = triggerManualSync();
-            setNotice(res.data ?? res.error ?? null);
-          }}
-        >
-          Jalankan Sinkronisasi Sekarang
-        </PrimaryButton>
+        <div className="space-y-0.5">
+          <p className="text-sm text-[#4B5563] dark:text-[#9CA3AF]">
+            {authMode === 'firebase'
+              ? 'Terhubung ke Firebase Firestore (asia-east1). Lampiran foto tetap tersimpan lokal.'
+              : 'Mode offline-first lokal aktif. Masuk dengan Google untuk sinkronisasi Firestore.'}
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {authMode === 'firebase' && cloudIsAdmin && !cloudSeedInitialized && (
+            <SecondaryButton
+              disabled={cloudSyncing}
+              onClick={async () => {
+                const res = await initializeCloudSeed();
+                setNotice({
+                  tone: res.ok ? 'success' : 'danger',
+                  text: res.data ?? res.error ?? 'Selesai.',
+                });
+              }}
+            >
+              Inisialisasi Data Cloud
+            </SecondaryButton>
+          )}
+          <PrimaryButton
+            disabled={cloudSyncing}
+            icon={<CloudCog className="w-4 h-4" />}
+            onClick={async () => {
+              const res = await triggerManualSync();
+              setNotice({
+                tone: res.ok ? (authMode === 'firebase' ? 'success' : 'warning') : 'danger',
+                text: res.data ?? res.error ?? 'Selesai.',
+              });
+            }}
+          >
+            {cloudSyncing ? 'Menyinkronkan...' : 'Jalankan Sinkronisasi'}
+          </PrimaryButton>
+        </div>
       </div>
 
-      {notice && <FieldNote tone="warning" text={notice} />}
+      {notice && <FieldNote tone={notice.tone} text={notice.text} />}
 
       {db.syncQueue.length === 0 ? (
         <Panel>

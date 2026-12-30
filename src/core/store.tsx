@@ -1,10 +1,26 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { ReportMethod, ReportStatus, SyncStatus, TaskStatus } from './enums';
 import { generateReportNumber, generateUuid, idempotencyKey } from './idGenerator';
 import type { ActiveSession, Employee, Report, Task, WorkflowDbState } from './models';
 import { verifyPassword } from './passwordHasher';
 import { hasPermission, Permission } from './permissionEngine';
 import { createSeedDatabase } from './seedData';
+import {
+  type CloudUserContext,
+  ensureCloudUserProfile,
+  fetchCloudWorkspace,
+  initializeCloudSeedData,
+  markNotificationReadInCloud,
+  pushAuditLogToCloud,
+  pushEmployeeToCloud,
+  pushNotificationToCloud,
+  pushReportToCloud,
+  pushTaskToCloud,
+  reviewReportInCloud,
+  updateTaskProgressInCloud,
+} from './cloudSync';
+import { auth, googleProvider } from '../lib/firebase';
 
 const DB_STORAGE_KEY = 'workflow_ops_db_v1';
 const SESSION_STORAGE_KEY = 'workflow_session_v1';
@@ -21,8 +37,13 @@ interface WorkflowContextValue {
   ready: boolean;
   db: WorkflowDbState | null;
   session: ActiveSession | null;
+  authMode: 'firebase' | 'local';
+  cloudIsAdmin: boolean;
+  cloudSeedInitialized: boolean;
+  cloudSyncing: boolean;
   darkMode: boolean;
   setDarkMode: (enabled: boolean) => void;
+  loginWithGoogle: () => Promise<WorkflowResult<ActiveSession>>;
   login: (email: string, password: string) => Promise<WorkflowResult<ActiveSession>>;
   logout: () => void;
   createTask: (input: {
@@ -82,7 +103,8 @@ interface WorkflowContextValue {
   markNotificationRead: (id: string) => void;
   markAllNotificationsRead: () => void;
   exportLocalBackup: () => WorkflowResult<string>;
-  triggerManualSync: () => WorkflowResult<string>;
+  initializeCloudSeed: () => Promise<WorkflowResult<string>>;
+  triggerManualSync: () => Promise<WorkflowResult<string>>;
 }
 
 const WorkflowContext = createContext<WorkflowContextValue | null>(null);
@@ -106,6 +128,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [ready, setReady] = useState(false);
   const [db, setDb] = useState<WorkflowDbState | null>(null);
   const [session, setSession] = useState<ActiveSession | null>(() => loadSession());
+  const [authMode, setAuthMode] = useState<'firebase' | 'local'>('local');
+  const [cloudIsAdmin, setCloudIsAdmin] = useState(false);
+  const [cloudSeedInitialized, setCloudSeedInitialized] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const cloudCtxRef = useRef<CloudUserContext | null>(null);
   const [darkMode, setDarkModeState] = useState<boolean>(() => {
     try {
       return localStorage.getItem(DARK_MODE_STORAGE_KEY) === 'true';
@@ -124,6 +151,37 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       // ignore storage errors
     }
   }, [darkMode]);
+
+  const persistDb = useCallback((updater: (prev: WorkflowDbState) => WorkflowDbState) => {
+    setDb((prev) => {
+      if (!prev) return prev;
+      const next = updater(prev);
+      try {
+        localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore quota error
+      }
+      return next;
+    });
+  }, []);
+
+  const mergeCloudSnapshot = useCallback(
+    (snapshot: Awaited<ReturnType<typeof fetchCloudWorkspace>>) => {
+      setCloudSeedInitialized(snapshot.seedInitialized);
+      persistDb((prev) => ({
+        ...prev,
+        departments: snapshot.departments.length > 0 ? snapshot.departments : prev.departments,
+        teams: snapshot.teams.length > 0 ? snapshot.teams : prev.teams,
+        employees: snapshot.employees.length > 0 ? snapshot.employees : prev.employees,
+        tasks: snapshot.tasks.length > 0 ? snapshot.tasks : prev.tasks,
+        reports: snapshot.reports.length > 0 ? snapshot.reports : prev.reports,
+        notifications:
+          snapshot.notifications.length > 0 ? snapshot.notifications : prev.notifications,
+        auditLogs: snapshot.auditLogs.length > 0 ? snapshot.auditLogs : prev.auditLogs,
+      }));
+    },
+    [persistDb]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -157,22 +215,77 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, []);
 
-  const persistDb = useCallback((updater: (prev: WorkflowDbState) => WorkflowDbState) => {
-    setDb((prev) => {
-      if (!prev) return prev;
-      const next = updater(prev);
-      try {
-        localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore quota error
+  // Auth readiness gate for Firebase Google Sign-In
+  useEffect(() => {
+    if (!ready) return;
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        cloudCtxRef.current = null;
+        setCloudIsAdmin(false);
+        return;
       }
-      return next;
+      try {
+        setCloudSyncing(true);
+        const ctx = await ensureCloudUserProfile(fbUser);
+        cloudCtxRef.current = ctx;
+        setAuthMode('firebase');
+        setCloudIsAdmin(ctx.isAdmin);
+        setSession(ctx.session);
+        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(ctx.session));
+        const snapshot = await fetchCloudWorkspace(ctx);
+        mergeCloudSnapshot(snapshot);
+      } catch (err) {
+        console.error('Firebase auth hydration error:', err);
+      } finally {
+        setCloudSyncing(false);
+      }
     });
-  }, []);
+    return unsubscribe;
+  }, [ready, mergeCloudSnapshot]);
+
+  const markSyncItem = useCallback(
+    (entityId: string, status: SyncStatus, lastError: string | null) => {
+      const now = Date.now();
+      persistDb((prev) => ({
+        ...prev,
+        syncQueue: prev.syncQueue.map((item) =>
+          item.entityId === entityId
+            ? { ...item, status, lastError, retryCount: item.retryCount + 1, updatedAt: now }
+            : item
+        ),
+      }));
+    },
+    [persistDb]
+  );
 
   const setDarkMode = useCallback((enabled: boolean) => {
     setDarkModeState(enabled);
   }, []);
+
+  const loginWithGoogle = useCallback(async (): Promise<WorkflowResult<ActiveSession>> => {
+    if (!db) return { ok: false, error: 'Aplikasi belum siap.' };
+    try {
+      setCloudSyncing(true);
+      const cred = await signInWithPopup(auth, googleProvider);
+      const ctx = await ensureCloudUserProfile(cred.user);
+      cloudCtxRef.current = ctx;
+      setAuthMode('firebase');
+      setCloudIsAdmin(ctx.isAdmin);
+      setSession(ctx.session);
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(ctx.session));
+      const snapshot = await fetchCloudWorkspace(ctx);
+      mergeCloudSnapshot(snapshot);
+      return { ok: true, data: ctx.session };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal masuk dengan Google.';
+      if (msg.includes('popup-closed-by-user')) {
+        return { ok: false, error: 'Jendela masuk Google ditutup.' };
+      }
+      return { ok: false, error: msg };
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, [db, mergeCloudSnapshot]);
 
   const login = useCallback(
     async (email: string, password: string): Promise<WorkflowResult<ActiveSession>> => {
@@ -198,6 +311,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         departmentId: user.departmentId,
         expiresAtMillis: Date.now() + SESSION_TTL_MS,
       };
+      setAuthMode('local');
+      setCloudIsAdmin(false);
+      cloudCtxRef.current = null;
       setSession(nextSession);
       localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
       persistDb((prev) => ({
@@ -211,7 +327,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             action: 'LOGIN',
             targetType: 'USER',
             targetId: user.id,
-            detail: `Masuk sebagai ${user.role}`,
+            detail: `Masuk lokal sebagai ${user.role}`,
             createdAt: Date.now(),
           },
           ...prev.auditLogs,
@@ -242,6 +358,12 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ],
       }));
     }
+    if (auth.currentUser) {
+      void signOut(auth);
+    }
+    cloudCtxRef.current = null;
+    setAuthMode('local');
+    setCloudIsAdmin(false);
     setSession(null);
     localStorage.removeItem(SESSION_STORAGE_KEY);
   }, [session, persistDb]);
@@ -279,6 +401,17 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         updatedAt: now,
         updatedBy: session.userId,
       };
+      const auditEntry = {
+        id: generateUuid(),
+        organizationId: session.organizationId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'CREATE_TASK',
+        targetType: 'TASK',
+        targetId: task.id,
+        detail: `Membuat pekerjaan: ${task.title}`,
+        createdAt: now,
+      };
       persistDb((prev) => ({
         ...prev,
         tasks: [task, ...prev.tasks],
@@ -299,24 +432,22 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           },
           ...prev.syncQueue,
         ],
-        auditLogs: [
-          {
-            id: generateUuid(),
-            organizationId: session.organizationId,
-            actorUserId: session.userId,
-            actorName: session.fullName,
-            action: 'CREATE_TASK',
-            targetType: 'TASK',
-            targetId: task.id,
-            detail: `Membuat pekerjaan: ${task.title}`,
-            createdAt: now,
-          },
-          ...prev.auditLogs,
-        ],
+        auditLogs: [auditEntry, ...prev.auditLogs],
       }));
+      if (cloudCtxRef.current) {
+        const uid = cloudCtxRef.current.session.userId;
+        void pushTaskToCloud(task, uid)
+          .then(() => {
+            markSyncItem(task.id, SyncStatus.SYNCED, null);
+            return pushAuditLogToCloud(auditEntry, uid);
+          })
+          .catch((err) => {
+            markSyncItem(task.id, SyncStatus.PENDING, err instanceof Error ? err.message : 'Gagal sinkron cloud');
+          });
+      }
       return { ok: true, data: task };
     },
-    [session, db, persistDb]
+    [session, db, persistDb, markSyncItem]
   );
 
   const updateTaskImage: WorkflowContextValue['updateTaskImage'] = useCallback(
@@ -456,11 +587,23 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const pct = taskItems.length > 0 ? Math.round((doneCount * 100) / taskItems.length) : 0;
         const status =
           pct >= 100 ? TaskStatus.COMPLETED : pct > 0 ? TaskStatus.IN_PROGRESS : TaskStatus.PENDING;
+        const taskObj = prev.tasks.find((t) => t.id === taskId);
+        if (cloudCtxRef.current && taskObj) {
+          void updateTaskProgressInCloud(
+            taskId,
+            status,
+            pct,
+            taskObj.version + 1,
+            cloudCtxRef.current.session.userId
+          ).catch(() => {});
+        }
         return {
           ...prev,
           taskChecklists: nextChecklists,
           tasks: prev.tasks.map((t) =>
-            t.id === taskId ? { ...t, progressPercent: pct, status, updatedAt: now, updatedBy: session.userId } : t
+            t.id === taskId
+              ? { ...t, progressPercent: pct, status, version: t.version + 1, updatedAt: now, updatedBy: session.userId }
+              : t
           ),
         };
       });
@@ -526,6 +669,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ...prev.auditLogs,
         ],
       }));
+      if (cloudCtxRef.current?.isAdmin) {
+        void pushEmployeeToCloud(entity, Boolean(input.existing), cloudCtxRef.current.session.userId).catch(() => {});
+      }
       return { ok: true, data: entity };
     },
     [session, persistDb]
@@ -611,6 +757,26 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const methodLabel =
         input.method === ReportMethod.OCR ? 'OCR' : input.method === ReportMethod.PHOTO ? 'Foto' : 'Formulir';
 
+      const notifEntry = {
+        id: generateUuid(),
+        organizationId: session.organizationId,
+        targetUserId: session.userId,
+        title: `Laporan Baru (${methodLabel})`,
+        message: `${report.reportNumber} dikirim oleh ${session.fullName} dan menunggu pemeriksaan.`,
+        isRead: false,
+        createdAt: now,
+      };
+      const auditEntry = {
+        id: generateUuid(),
+        organizationId: session.organizationId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'SUBMIT_REPORT',
+        targetType: 'REPORT',
+        targetId: report.id,
+        detail: `Mengirim ${report.reportNumber} via ${methodLabel}`,
+        createdAt: now,
+      };
       persistDb((prev) => ({
         ...prev,
         reports: [report, ...prev.reports],
@@ -666,36 +832,26 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           },
           ...prev.syncQueue,
         ],
-        notifications: [
-          {
-            id: generateUuid(),
-            organizationId: session.organizationId,
-            targetUserId: null,
-            title: `Laporan Baru (${methodLabel})`,
-            message: `${report.reportNumber} dikirim oleh ${session.fullName} dan menunggu pemeriksaan.`,
-            isRead: false,
-            createdAt: now,
-          },
-          ...prev.notifications,
-        ],
-        auditLogs: [
-          {
-            id: generateUuid(),
-            organizationId: session.organizationId,
-            actorUserId: session.userId,
-            actorName: session.fullName,
-            action: 'SUBMIT_REPORT',
-            targetType: 'REPORT',
-            targetId: report.id,
-            detail: `Mengirim ${report.reportNumber} via ${methodLabel}`,
-            createdAt: now,
-          },
-          ...prev.auditLogs,
-        ],
+        notifications: [notifEntry, ...prev.notifications],
+        auditLogs: [auditEntry, ...prev.auditLogs],
       }));
+      if (cloudCtxRef.current) {
+        const uid = cloudCtxRef.current.session.userId;
+        void pushReportToCloud(report, input.attachmentFileName, input.ocrQualityWarning, uid)
+          .then(() => {
+            markSyncItem(report.id, SyncStatus.SYNCED, null);
+            return Promise.all([
+              pushNotificationToCloud(notifEntry, uid, uid),
+              pushAuditLogToCloud(auditEntry, uid),
+            ]);
+          })
+          .catch((err) => {
+            markSyncItem(report.id, SyncStatus.PENDING, err instanceof Error ? err.message : 'Gagal sinkron cloud');
+          });
+      }
       return { ok: true, data: report };
     },
-    [session, db, persistDb]
+    [session, db, persistDb, markSyncItem]
   );
 
   const reviewReport: WorkflowContextValue['reviewReport'] = useCallback(
@@ -714,6 +870,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const now = Date.now();
       const newStatus = approve ? ReportStatus.APPROVED : ReportStatus.REVISION_REQUIRED;
+      const approvalId = generateUuid();
       persistDb((prev) => ({
         ...prev,
         reports: prev.reports.map((r) =>
@@ -731,7 +888,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ),
         approvals: [
           {
-            id: generateUuid(),
+            id: approvalId,
             organizationId: session.organizationId,
             reportId,
             reviewerUserId: session.userId,
@@ -774,9 +931,23 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ...prev.auditLogs,
         ],
       }));
+      if (cloudCtxRef.current?.isAdmin) {
+        void reviewReportInCloud(
+          report,
+          approve ? 'APPROVED' : 'REVISION_REQUIRED',
+          note.trim(),
+          cloudCtxRef.current.session.userId,
+          session.fullName,
+          approvalId
+        )
+          .then(() => markSyncItem(reportId, SyncStatus.SYNCED, null))
+          .catch((err) => {
+            markSyncItem(reportId, SyncStatus.PENDING, err instanceof Error ? err.message : 'Gagal sinkron persetujuan');
+          });
+      }
       return { ok: true };
     },
-    [session, db, persistDb]
+    [session, db, persistDb, markSyncItem]
   );
 
   const markNotificationRead = useCallback(
@@ -785,6 +956,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...prev,
         notifications: prev.notifications.map((n) => (n.id === id ? { ...n, isRead: true } : n)),
       }));
+      if (cloudCtxRef.current) {
+        void markNotificationReadInCloud(id).catch(() => {});
+      }
     },
     [persistDb]
   );
@@ -865,33 +1039,69 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [session, db, persistDb]);
 
-  const triggerManualSync: WorkflowContextValue['triggerManualSync'] = useCallback(() => {
-    if (!db) return { ok: false, error: 'Database belum siap.' };
-    const now = Date.now();
-    const pendingCount = db.syncQueue.filter((q) => q.status === SyncStatus.PENDING).length;
-    if (pendingCount === 0) {
-      return { ok: true, data: 'Tidak ada antrean menunggu sinkronisasi.' };
+  const initializeCloudSeed = useCallback(async (): Promise<WorkflowResult<string>> => {
+    const ctx = cloudCtxRef.current;
+    if (!ctx || !ctx.isAdmin) {
+      return { ok: false, error: 'Hanya Owner/Admin terverifikasi (Google Auth) yang dapat menginisialisasi data cloud.' };
     }
-    // Honest offline-first behavior: without a configured backend server URL,
-    // items stay safely queued as PENDING rather than falsely claiming synced.
-    persistDb((prev) => ({
-      ...prev,
-      syncQueue: prev.syncQueue.map((item) =>
-        item.status === SyncStatus.PENDING
-          ? {
-              ...item,
-              retryCount: item.retryCount + 1,
-              lastError: 'Mode lokal offline-first aktif. Hubungkan server backend untuk sinkronisasi cloud.',
-              updatedAt: now,
-            }
-          : item
-      ),
-    }));
-    return {
-      ok: true,
-      data: `${pendingCount} item tetap tersimpan aman di antrean lokal (menunggu server sinkronisasi).`,
-    };
-  }, [db, persistDb]);
+    try {
+      setCloudSyncing(true);
+      const res = await initializeCloudSeedData(ctx);
+      const snapshot = await fetchCloudWorkspace(ctx);
+      mergeCloudSnapshot(snapshot);
+      if (!res.seeded) {
+        return { ok: true, data: 'Data awal cloud sudah pernah diinisialisasi sebelumnya.' };
+      }
+      return { ok: true, data: `${res.count} dokumen awal berhasil disimpan ke Firestore.` };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Gagal inisialisasi cloud.' };
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, [mergeCloudSnapshot]);
+
+  const triggerManualSync: WorkflowContextValue['triggerManualSync'] = useCallback(async () => {
+    if (!db) return { ok: false, error: 'Database belum siap.' };
+    const ctx = cloudCtxRef.current;
+    if (!ctx) {
+      const now = Date.now();
+      const pendingCount = db.syncQueue.filter((q) => q.status === SyncStatus.PENDING).length;
+      persistDb((prev) => ({
+        ...prev,
+        syncQueue: prev.syncQueue.map((item) =>
+          item.status === SyncStatus.PENDING
+            ? {
+                ...item,
+                retryCount: item.retryCount + 1,
+                lastError: 'Masuk dengan Google (Firebase Auth) untuk sinkronisasi ke Firestore.',
+                updatedAt: now,
+              }
+            : item
+        ),
+      }));
+      return {
+        ok: true,
+        data:
+          pendingCount === 0
+            ? 'Mode lokal aktif. Masuk dengan Google untuk sinkronisasi cloud.'
+            : `${pendingCount} item tetap aman di antrean lokal. Masuk dengan Google untuk sinkronisasi ke Firestore.`,
+      };
+    }
+
+    try {
+      setCloudSyncing(true);
+      const snapshot = await fetchCloudWorkspace(ctx);
+      mergeCloudSnapshot(snapshot);
+      return {
+        ok: true,
+        data: `Sinkronisasi Firestore berhasil (${snapshot.tasks.length} tugas, ${snapshot.reports.length} laporan, ${snapshot.departments.length} divisi).`,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Sinkronisasi Firestore gagal.' };
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, [db, persistDb, mergeCloudSnapshot]);
 
   return (
     <WorkflowContext.Provider
@@ -899,8 +1109,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ready,
         db,
         session,
+        authMode,
+        cloudIsAdmin,
+        cloudSeedInitialized,
+        cloudSyncing,
         darkMode,
         setDarkMode,
+        loginWithGoogle,
         login,
         logout,
         createTask,
@@ -915,6 +1130,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         markNotificationRead,
         markAllNotificationsRead,
         exportLocalBackup,
+        initializeCloudSeed,
         triggerManualSync,
       }}
     >

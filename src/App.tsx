@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AppShell, type AppScreen } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { SyncStatus } from './core/enums';
 import type { PendingOcrPayload } from './core/models';
 import { useWorkflow, WorkflowProvider } from './core/store';
@@ -158,9 +159,11 @@ const WorkflowRouter: React.FC = () => {
 
 export function App() {
   return (
-    <WorkflowProvider>
-      <WorkflowRouter />
-    </WorkflowProvider>
+    <ErrorBoundary>
+      <WorkflowProvider>
+        <WorkflowRouter />
+      </WorkflowProvider>
+    </ErrorBoundary>
   );
 }
 

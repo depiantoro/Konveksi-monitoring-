@@ -14,6 +14,7 @@ import {
 import { USER_ROLE_META, UserRole } from '../core/enums';
 import type { ActiveSession } from '../core/models';
 import { SyncStatusButton } from './ui';
+import { OfflineBanner } from './PWAControls';
 
 export type AppScreen =
   | { name: 'DASHBOARD' }
@@ -293,6 +294,7 @@ export const AppShell: React.FC<{
           );
         })}
       </nav>
+      <OfflineBanner />
     </div>
   );
 };
