@@ -1,0 +1,76 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* BrandTokens from Saputra Group Android app */
+  --color-logo-red: #E80102;
+  --color-logo-black: #010101;
+
+  --color-brand-crimson: #C80405;
+  --color-brand-crimson-dark: #FF4D4F;
+  --color-brand-crimson-soft: #FEE2E2;
+
+  --color-canvas-light: #F6F7F9;
+  --color-surface-light: #FFFFFF;
+  --color-surface-var-light: #ECEEF2;
+  --color-outline-light: #D1D5DB;
+  --color-ink-light: #111315;
+  --color-muted-light: #4B5563;
+
+  --color-canvas-dark: #0B0C0E;
+  --color-surface-dark: #141619;
+  --color-surface-var-dark: #1F2227;
+  --color-outline-dark: #32363E;
+  --color-ink-dark: #F3F4F6;
+  --color-muted-dark: #9CA3AF;
+
+  --color-status-success: #15803D;
+  --color-status-success-bg: #DCFCE7;
+  --color-status-warning: #D97706;
+  --color-status-warning-bg: #FEF3C7;
+  --color-status-danger: #C80405;
+  --color-status-danger-bg: #FEE2E2;
+  --color-status-info: #1D4ED8;
+  --color-status-info-bg: #DBEAFE;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+  }
+  body {
+    margin: 0;
+    min-height: 100vh;
+  }
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Smooth transitions & focus rings */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid #C80405;
+  outline-offset: 2px;
+}
+
+.dark button:focus-visible,
+.dark a:focus-visible,
+.dark input:focus-visible,
+.dark textarea:focus-visible,
+.dark select:focus-visible {
+  outline-color: #FF4D4F;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

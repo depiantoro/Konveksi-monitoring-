@@ -1,0 +1,5 @@
+{
+  "name": "Saputra Group",
+  "description": "Sistem Manajemen Tenaga Kerja & Operasional Multi-Divisi offline-first untuk Saputra Group.",
+  "requestFramePermissions": ["camera"]
+}
